@@ -70,7 +70,7 @@ class ImageAnalyzer:
                 if not matched:
                     self.hashes[h_str] = [img_url]
                     
-            # Ek Mantık: Resim var ama yorum metni çok kısa veya boş
+            # Ek Mantık 1: Resim var ama yorum metni çok kısa veya boş
             text = review.get('text', '').strip()
             is_empty_text = len(text) < 3
             
@@ -84,5 +84,56 @@ class ImageAnalyzer:
                     "text": text or "[Sadece Görsel]",
                     "reason": "Düşük Güvenlikli Değerlendirme: Betimleyici metin içermeyen şüpheli görsel paylaşımı."
                 })
+                
+            # Ek Mantık 2: Gemini API ile ürünle alakasız görsel tespiti
+            # Sadece ilk kopya olmayan görseli test et (performans için)
+            if not is_duplicate_found and images:
+                img_url_to_check = images[0]
+                img_to_check = self.download_image(img_url_to_check)
+                if img_to_check:
+                    try:
+                        if not hasattr(self, 'gemini_model'):
+                            import os
+                            import google.generativeai as genai
+                            api_key = os.getenv("GEMINI_API_KEY")
+                            if api_key:
+                                genai.configure(api_key=api_key)
+                                logger.info("Gemini Vision API modeli yükleniyor...")
+                                self.gemini_model = genai.GenerativeModel('gemini-2.5-flash')
+                            else:
+                                logger.warning("GEMINI_API_KEY bulunamadı, yapay zeka görsel analizi atlanıyor.")
+                                self.gemini_model = None
+                                
+                        if self.gemini_model:
+                            prompt = (
+                                "Bu görsel bir e-ticaret sitesindeki bir kullanıcı yorumundan alınmıştır. "
+                                "Bu görselin türü nedir? Sadece şu kelimelerden BİRİNİ döndür: "
+                                "'PRODUCT' (ürün, eşya, kargo paketi veya kutu), "
+                                "'MEME' (internet şakası veya komik görsel), "
+                                "'SELFIE' (insan yüzü veya selfie), "
+                                "'SCREENSHOT' (sadece metin veya ekran görüntüsü), "
+                                "'BLANK' (tamamen boş/karanlık görsel). "
+                                "Cevabın sadece tek bir kelime olsun."
+                            )
+                            response = self.gemini_model.generate_content([prompt, img_to_check])
+                            
+                            if response and response.text:
+                                result_label = response.text.strip().upper()
+                                irrelevant_labels = ["MEME", "SELFIE", "SCREENSHOT", "BLANK"]
+                                
+                                if result_label in irrelevant_labels:
+                                    tr_labels = {
+                                        "MEME": "Meme/İnternet şakası",
+                                        "SELFIE": "Selfie/Yüz fotoğrafı",
+                                        "SCREENSHOT": "Ekran Görüntüsü/Metin",
+                                        "BLANK": "Boş Görsel"
+                                    }
+                                    suspicious_list.append({
+                                        "text": text or "[Sadece Görsel]",
+                                        "reason": f"Alakasız Görsel Tespiti (Gemini AI): Yüklenen görselin ürünle ilgisiz olduğu tespit edildi ({tr_labels.get(result_label, result_label)}). Bot ağları tarafından puan manipülasyonu için rastgele görseller kullanılıyor olabilir."
+                                    })
+                    except Exception as ai_err:
+                        logger.error(f"Gemini API görsel sınıflandırma hatası: {ai_err}")
+                        self.gemini_model = None # Hata durumunda devre dışı bırak
                 
         return suspicious_list

@@ -60,3 +60,24 @@ def calculate_text_complexity(text: str) -> dict:
         "char_count": num_chars,
         "avg_word_length": num_chars / num_words if num_words > 0 else 0
     }
+
+def calculate_uppercase_ratio(text: str) -> float:
+    """Metindeki büyük harflerin tüm harflere oranını hesaplar (0.0 ile 1.0 arası)."""
+    if not text: return 0.0
+    letters = [c for c in text if c.isalpha()]
+    if not letters: return 0.0
+    upper_count = sum(1 for c in letters if c.isupper())
+    return upper_count / len(letters)
+
+def count_repeated_characters(text: str) -> int:
+    """Metinde ardışık 3 veya daha fazla tekrar eden karakter öbeklerinin sayısını döndürür (örn: süpeeeeer -> 1)."""
+    if not text: return 0
+    # En az 3 kez tekrar eden karakter gruplarını bul (örn: eeee, aaaa)
+    matches = re.findall(r'([a-zA-Z])\1{2,}', text)
+    return len(matches)
+
+def count_excessive_punctuation(text: str) -> int:
+    """Metinde ardışık 3 veya daha fazla kullanılan noktalama işaretlerinin (!?.) sayısını döndürür (örn: Harika!!! -> 1)."""
+    if not text: return 0
+    matches = re.findall(r'([!?.]){3,}', text)
+    return len(matches)

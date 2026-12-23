@@ -24,6 +24,7 @@ let pollInterval = null;
 function handleCacheState(data, tabId) {
     const btn = document.getElementById('scan-btn');
     const rescanBtn = document.getElementById('rescan-btn');
+    const stopBtn = document.getElementById('stop-btn');
     const loading = document.getElementById('loading');
     const success = document.getElementById('success');
     const error = document.getElementById('error');
@@ -32,7 +33,8 @@ function handleCacheState(data, tabId) {
 
     if (data.status === 'scanning') {
         btn.classList.add('hidden');
-        rescanBtn.classList.remove('hidden'); // Kilitlenmeyi önlemek için Yeniden Tara butonu tarama esnasında da açık kalsın!
+        rescanBtn.classList.remove('hidden');
+        stopBtn.classList.remove('hidden');
         loading.classList.remove('hidden');
         success.classList.add('hidden');
         error.classList.add('hidden');
@@ -43,6 +45,7 @@ function handleCacheState(data, tabId) {
     else if (data.status === 'completed') {
         stopPolling();
         loading.classList.add('hidden');
+        stopBtn.classList.add('hidden');
         btn.classList.add('hidden');
         rescanBtn.classList.remove('hidden');
         
@@ -56,6 +59,7 @@ function handleCacheState(data, tabId) {
     else if (data.status === 'error') {
         stopPolling();
         loading.classList.add('hidden');
+        stopBtn.classList.add('hidden');
         btn.classList.add('hidden');
         rescanBtn.classList.remove('hidden');
         error.classList.remove('hidden');
@@ -122,3 +126,34 @@ async function startScan() {
 // ========== EVENT LISTENERS ==========
 document.getElementById('scan-btn').addEventListener('click', startScan);
 document.getElementById('rescan-btn').addEventListener('click', startScan);
+document.getElementById('stop-btn').addEventListener('click', async () => {
+    try {
+        const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+        
+        // Background'a anında iptal mesajı gönder (ve varsa eski url parametresini ver)
+        chrome.runtime.sendMessage({ action: 'cancelScan', url: tab?.url, tabId: tab?.id });
+        
+        // Polling'i anında durdur
+        stopPolling();
+        
+        // Cache'i temizle
+        if (tab && tab.url) {
+            const pageUrl = tab.url.split('?')[0].split('#')[0];
+            const cacheKey = 'decepta_cache_' + pageUrl;
+            await chrome.storage.local.remove(cacheKey);
+        }
+        
+        // UI'yi tamamen sıfırla (Başlangıç durumuna dön)
+        document.getElementById('scan-btn').classList.remove('hidden');
+        document.getElementById('rescan-btn').classList.add('hidden');
+        document.getElementById('stop-btn').classList.add('hidden');
+        document.getElementById('loading').classList.add('hidden');
+        document.getElementById('success').classList.add('hidden');
+        document.getElementById('error').classList.add('hidden');
+        document.getElementById('debug-info').classList.add('hidden');
+        
+        document.getElementById('status-text').textContent = 'Tarama iptal edildi. Yeni tarama başlatabilirsiniz.';
+    } catch(e) {
+        console.error("İptal sırasında hata:", e);
+    }
+});

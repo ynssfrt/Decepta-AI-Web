@@ -1,17 +1,39 @@
 // Decepta AI - Extension Background Worker
 // Tarama işlemlerini arka planda yürüterek popup kapandığında işlemin kesilmesini önler.
 
+let currentScanId = 0;
+const MAX_REVIEWS_LIMIT = 250;
+
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     if (request.action === 'startScan') {
-        startScanInBackground(request.tabId, request.url)
-            .then(() => console.log('Arka plan tarama tamamlandı.'))
-            .catch(e => console.error('Arka plan tarama hatası:', e));
+        currentScanId++;
+        const scanId = currentScanId;
+        startScanInBackground(request.tabId, request.url, scanId)
+            .then(() => console.log(`Arka plan tarama tamamlandı (Scan ID: ${scanId}).`))
+            .catch(e => console.error(`Arka plan tarama hatası (Scan ID: ${scanId}):`, e));
+        sendResponse({ success: true });
+    } else if (request.action === 'cancelScan') {
+        currentScanId++; // Mevcut scanId'yi geçersiz kılar, devam eden taramaları anında düşürür.
+        console.log('[Decepta AI] Tarama iptal edildi.');
+        
+        // Cache'i anında temizle
+        if (request.url) {
+            const cleanUrl = request.url.split('?')[0].split('#')[0];
+            chrome.storage.local.remove('decepta_cache_' + cleanUrl);
+        }
+
+        // Açık olan sekmedeki kaydırma işlemlerini durdurmak için storage bayrağını ayarla
+        chrome.storage.local.set({ deceptaCancelScan: true });
+        
         sendResponse({ success: true });
     }
     return true; // Asenkron response için gerekli
 });
 
-async function startScanInBackground(tabId, targetUrl) {
+async function startScanInBackground(tabId, targetUrl, scanId) {
+    // Yeni tarama başlarken iptal bayrağını temizle
+    await chrome.storage.local.remove('deceptaCancelScan');
+
     let scanLogs = [];
     const logScan = (msg) => {
         console.log("[Decepta AI Log] " + msg);
@@ -51,7 +73,9 @@ async function startScanInBackground(tabId, targetUrl) {
                 func: async () => {
                     await new Promise(resolve => {
                         let totalScrolled = 0; const scrollStep = 600; const delayMs = 400;
-                        const scrollDown = () => {
+                        const scrollDown = async () => {
+                            const { deceptaCancelScan } = await chrome.storage.local.get('deceptaCancelScan');
+                            if (deceptaCancelScan) return resolve();
                             window.scrollBy(0, scrollStep); totalScrolled += scrollStep;
                             if (totalScrolled < document.documentElement.scrollHeight) setTimeout(scrollDown, delayMs);
                             else setTimeout(resolve, 1500);
@@ -75,7 +99,9 @@ async function startScanInBackground(tabId, targetUrl) {
                 func: async () => {
                     await new Promise(resolve => {
                         let step = 0; const steps = 8;
-                        const scroll = () => {
+                        const scroll = async () => {
+                            const { deceptaCancelScan } = await chrome.storage.local.get('deceptaCancelScan');
+                            if (deceptaCancelScan) return resolve();
                             step++;
                             // Her adımda sayfayı 1500px kaydır ve dinamik maksimum yüksekliğe scroll et
                             window.scrollBy(0, 1500);
@@ -140,12 +166,14 @@ async function startScanInBackground(tabId, targetUrl) {
                 target: { tabId },
                 func: async () => {
                     await new Promise(resolve => {
-                        let step = 0; const steps = 12;
-                        const scroll = () => {
+                        let step = 0; const steps = 25;
+                        const scroll = async () => {
+                            const { deceptaCancelScan } = await chrome.storage.local.get('deceptaCancelScan');
+                            if (deceptaCancelScan) return resolve();
                             step++;
                             window.scrollBy(0, 800);
-                            if (step < steps) setTimeout(scroll, 300);
-                            else setTimeout(resolve, 1000);
+                            if (step < steps) setTimeout(scroll, 200);
+                            else setTimeout(resolve, 1500);
                         };
                         scroll();
                     });
@@ -155,44 +183,67 @@ async function startScanInBackground(tabId, targetUrl) {
         }
 
         // ======== Hepsiburada Pagination ========
-        let hbPhotoCount = 0;
-        let hbTextReviewCount = 0;
         let hbStats = null;
+        let hbTotalReviewCount = 0;
         if (isHepsiburada) {
-            hbStats = await scanHepsiburadaAllPages(tabId, targetUrl, logScan);
-            hbPhotoCount = hbStats.photoCount;
-            hbTextReviewCount = hbStats.textReviewCount;
+            hbStats = await scanHepsiburadaAllPages(tabId, targetUrl, logScan, scanId);
+            hbTotalReviewCount = hbStats.detailedReviews ? hbStats.detailedReviews.length : 0;
         }
 
+        if (scanId !== currentScanId) {
+            console.warn(`[Decepta AI] Scan ID ${scanId} iptal edildiği için durduruluyor.`);
+            return;
+        }
         
         // ======== Veri Çekme ========
-        const results = await chrome.scripting.executeScript({
-            target: { tabId },
-            files: ['content.js']
-        });
+        // Sekme kapanmışsa veya yoksa hatayı yakala
+        let results;
+        try {
+            results = await chrome.scripting.executeScript({
+                target: { tabId },
+                files: ['content.js']
+            });
+        } catch (scriptErr) {
+            if (scriptErr.message.includes('No tab with id')) {
+                throw new Error("Tarama sırasında sekme kapatıldı.");
+            }
+            throw scriptErr;
+        }
         
         const pageData = results[0]?.result;
         if (!pageData || !pageData.extracted_data) throw new Error("Veri çekilemedi veya sayfa engelledi.");
         
+        const ed = pageData.extracted_data;
+
         if (isHepsiburada) {
-            const ratingsCount = pageData.extracted_data.total_ratings || 0;
-            pageData.extracted_data.photo_reviews_count = ratingsCount > 0 ? Math.min(hbPhotoCount, ratingsCount) : hbPhotoCount;
-            // Yorum sayısı (Yazılı yorumlar): Eklenti çıktısında sayfa başlığı (54 Yorum) ile QA uyumu sağlamak için 
-            // resmi yorum sayısını koruyoruz. Eğer bulunamadıysa taranan sayıyı kullanıyoruz.
-            const officialReviewsCount = pageData.extracted_data.total_reviews || 0;
+            // Yorum sayısı: Eklenti çıktısında QA uyumu sağlamak için resmi yorum sayısını koruyoruz.
+            // Eğer bulunamadıysa taranan toplam yorum sayısını (metinli + fotoğraflı) kullanıyoruz.
+            const officialReviewsCount = ed.total_reviews || 0;
             if (officialReviewsCount === 0) {
-                pageData.extracted_data.total_reviews = hbTextReviewCount;
+                ed.total_reviews = hbTotalReviewCount;
             }
             
             // Tüm sayfalar taranarak biriktirilen eşsiz yorumları inject et
             if (hbStats && hbStats.comments && hbStats.comments.length > 0) {
-                pageData.extracted_data.comments = hbStats.comments;
-                pageData.extracted_data.detailed_reviews = hbStats.detailedReviews;
+                ed.comments = hbStats.comments;
+                ed.detailed_reviews = hbStats.detailedReviews;
             }
         }
         
+        // 250 Yorum Limiti (Tüm platformlar için)
+        // Eğer DOM üzerinden 250'den fazla yorum toplandıysa, backend'in yapacağı gibi eklenti de 250'den sonrasını keser
+        if (ed.detailed_reviews && ed.detailed_reviews.length > MAX_REVIEWS_LIMIT) {
+            ed.detailed_reviews = ed.detailed_reviews.slice(0, MAX_REVIEWS_LIMIT);
+            ed.comments = ed.comments.slice(0, MAX_REVIEWS_LIMIT);
+        }
+        
+        // Fotoğraflı Yorum Sayısı: Frontend/DOM'dan gelen fotoğraf adedini değil, 
+        // doğrudan backend gibi fotoğraf içeren YORUM sayısını (limitlenmiş liste üzerinden) hesapla
+        if (ed.detailed_reviews) {
+            ed.photo_reviews_count = ed.detailed_reviews.filter(r => (r.images && r.images.length > 0) || r.hasPhoto).length;
+        }
+
         // ======== Debug UI Oluştur ========
-        const ed = pageData.extracted_data;
         const photoCount = ed.photo_reviews_count || 0;
         let debugHtml = `
             <b>🔍 Eklenti Çıktısı (v10):</b><br>
@@ -201,7 +252,7 @@ async function startScanInBackground(tabId, targetUrl) {
             💬 Yorum: <b>${ed.total_reviews}</b><br>
             📸 Fotoğraflı yorum: <b>${photoCount}</b>
         `;
-        if (isHepsiburada && hbPhotoCount > 0) debugHtml += `<br>📄 HB tarama: <b>${hbTextReviewCount} yorum, ${hbPhotoCount} fotoğraf</b>`;
+        if (isHepsiburada) debugHtml += `<br>📄 HB tarama: <b>${hbTotalReviewCount} yorum</b> (250 limitli)`;
         // Tarama günlüklerini ekle!
         if (scanLogs.length > 0) {
             debugHtml += `<br><br><b>📋 Tarama Günlüğü:</b><br><div style="font-size:10px; max-height:160px; overflow-y:auto; background:#1e293b; color:#cbd5e1; padding:6px; border-radius:4px; font-family:monospace; text-align:left; line-height:1.3; border: 1px solid #475569; white-space: nowrap;">${scanLogs.join('<br>')}</div>`;
@@ -231,6 +282,9 @@ async function startScanInBackground(tabId, targetUrl) {
         
         // ======== Cache'e Kaydet ========
         const cacheKey = 'decepta_cache_' + targetUrl.split('?')[0].split('#')[0];
+        
+        if (scanId !== currentScanId) return; // İptal edildiyse cache'e kaydetme!
+        
         await chrome.storage.local.set({ [cacheKey]: {
             status: 'completed',
             debugHtml: debugHtml,
@@ -239,11 +293,25 @@ async function startScanInBackground(tabId, targetUrl) {
         }});
         
     } catch (err) {
-        console.error("[Decepta AI Background]", err);
+        const errMsg = String(err.message || err);
+        const isCancelledOrClosed = errMsg.includes('No tab with id') || 
+                                    errMsg.includes('Tarama kullanıcı tarafından iptal edildi') ||
+                                    errMsg.includes('Tarama sırasında sekme kapatıldı') ||
+                                    errMsg.includes('Frame with ID 0 was removed') ||
+                                    errMsg.includes('The frame was removed');
+        
+        if (isCancelledOrClosed) {
+            console.log(`[Decepta AI Background] Scan ID ${scanId} durduruldu/sekme kapandı:`, errMsg);
+        } else {
+            console.error(`[Decepta AI Background] Scan ID ${scanId}:`, err);
+        }
+        
+        if (scanId !== currentScanId) return; // İptal edilmişse error olarak bile cache'e kaydetme!
+        
         const cacheKey = 'decepta_cache_' + targetUrl.split('?')[0].split('#')[0];
         await chrome.storage.local.set({ [cacheKey]: {
             status: 'error',
-            errorMsg: "❌ " + err.message,
+            errorMsg: isCancelledOrClosed ? "⚠️ Tarama iptal edildi veya sekme kapatıldı." : "❌ " + err.message,
             timestamp: Date.now()
         }});
     }
@@ -329,11 +397,15 @@ async function waitForReviewCards(tabId, maxWaitMs = 8000) {
     });
 }
 
-// Hepsiburada SPA sayfa geçişinin fiziksel olarak gerçekleşmesini bekler
-async function waitForPageTransition(tabId, allSeenSigs, maxWaitMs = 5000) {
+async function waitForPageTransition(tabId, allSeenSigs, maxWaitMs = 5000, scanId = 0) {
     const startTime = Date.now();
     return new Promise(resolve => {
         const check = setInterval(async () => {
+            if (scanId !== 0 && scanId !== currentScanId) {
+                clearInterval(check);
+                resolve(false);
+                return;
+            }
             try {
                 const stats = await getReviewSignaturesOnPage(tabId);
                 const firstCardSig = stats?.reviews?.[0]?.sig;
@@ -380,7 +452,7 @@ async function waitForPageTransition(tabId, allSeenSigs, maxWaitMs = 5000) {
 }
 
 
-async function scanHepsiburadaAllPages(tabId, baseUrl, logScan = console.log) {
+async function scanHepsiburadaAllPages(tabId, baseUrl, logScan = console.log, scanId = 0) {
     let uniquePhotos = new Set();
     let uniqueTexts = new Set();
     let allReviewsMap = new Map(); // sig -> { text, images }
@@ -518,22 +590,38 @@ async function scanHepsiburadaAllPages(tabId, baseUrl, logScan = console.log) {
         await scrollAndAccumulateReviews(tabId, uniquePhotos, uniqueTexts, allReviewsMap, allSeenSigs, 1);
         logScan(`Sayfa 1 tamamlandı. Toplanan metinli yorum: ${uniqueTexts.size}, fotoğraflı: ${uniquePhotos.size}`);
         
+        // 250 yorum limiti kontrolü — Sayfa 1 sonrası bile aşıldıysa devam etme
+        let reachedLimit = allReviewsMap.size >= MAX_REVIEWS_LIMIT;
+        if (reachedLimit) {
+            logScan(`[Limit] Sayfa 1'de bile ${MAX_REVIEWS_LIMIT} yorum limitine ulaşıldı. Ek sayfa taranmayacak.`);
+        }
+        
         for (let page = 2; page <= totalPages; page++) {
+            // İptal kontrolü
+            if (scanId !== currentScanId) {
+                logScan(`[İptal] Kullanıcı taramayı durdurdu. Sayfa ${page - 1}'e kadar toplanan veriler gönderilecek ancak ana akışta işlem iptal edilecek.`);
+                break;
+            }
+            // 250 yorum hard limiti
+            if (allReviewsMap.size >= MAX_REVIEWS_LIMIT) {
+                logScan(`[Limit] ${MAX_REVIEWS_LIMIT} yorum limitine ulaşıldı (toplam: ${allReviewsMap.size}). Tarama sonlandırılıyor.`);
+                break;
+            }
+            
             try {
                 // Her sayfa için doğrudan URL'ye yönlendirerek temiz ve kararlı bir sayfa yüklemesi sağlıyoruz.
-                // Bu sayede SPA tıklama event kaçırmaları, React event bubbling kilitlenmeleri ve DOM render gecikmeleri 100% önlenir.
                 const pageUrl = baseUrl.split('?')[0].split('#')[0] + '?sayfa=' + page;
                 logScan(`Sayfa ${page} yönlendirmesi başlatılıyor...`);
                 await navigateTabToUrl(tabId, pageUrl, 2000);
                 
                 logScan(`Sayfa ${page} geçişinin fiziksel olarak gerçekleşmesi bekleniyor...`);
-                await waitForPageTransition(tabId, allSeenSigs, 6000);
+                await waitForPageTransition(tabId, allSeenSigs, 6000, scanId);
                 
                 // Sayfa değiştiğine göre adım adım kaydırarak Sayfa N'deki tüm yorumları oku
                 logScan(`Sayfa ${page} yorumları analiz ediliyor...`);
                 const beforeTextsCount = uniqueTexts.size;
                 const beforePhotosCount = uniquePhotos.size;
-                const pageResult = await scrollAndAccumulateReviews(tabId, uniquePhotos, uniqueTexts, allReviewsMap, allSeenSigs, page);
+                const pageResult = await scrollAndAccumulateReviews(tabId, uniquePhotos, uniqueTexts, allReviewsMap, allSeenSigs, page, scanId);
                 
                 const addedTexts = uniqueTexts.size - beforeTextsCount;
                 const addedPhotos = uniquePhotos.size - beforePhotosCount;
@@ -559,7 +647,7 @@ async function scanHepsiburadaAllPages(tabId, baseUrl, logScan = console.log) {
             if (val.text && val.text.length > 0) {
                 commentsList.push(val.text);
             }
-            detailedReviewsList.push({ text: val.text || "", images: val.images || [] });
+            detailedReviewsList.push({ text: val.text || "", images: val.images || [], hasPhoto: val.hasPhoto || false });
         });
 
         return { 
@@ -575,7 +663,7 @@ async function scanHepsiburadaAllPages(tabId, baseUrl, logScan = console.log) {
     return { photoCount: uniquePhotos.size, textReviewCount: uniqueTexts.size, comments: [], detailedReviews: [] };
 }
 
-async function scrollAndAccumulateReviews(tabId, uniquePhotos, uniqueTexts, allReviewsMap, allSeenSigs, pageNum) {
+async function scrollAndAccumulateReviews(tabId, uniquePhotos, uniqueTexts, allReviewsMap, allSeenSigs, pageNum, scanId = 0) {
     let addedAnyNew = false;
     let pageReviews = []; // Görülen tüm benzersiz yorumlar
     let seenSigs = new Set();
@@ -583,9 +671,6 @@ async function scrollAndAccumulateReviews(tabId, uniquePhotos, uniqueTexts, allR
     const processStats = (sList) => {
         if (!sList || !sList.reviews) return;
         sList.reviews.forEach(r => {
-            // Her sayfa için benzersiz bir imza üretmek amacıyla sayfa numarasını (pageNum) ekliyoruz.
-            // Bu sayede farklı sayfalarda yer alan ama isim/tarih/içerik olarak birebir aynı olan organik yorumlar
-            // (özellikle Hepsiburada'daki maskelenmiş "Kullanıcı" yorumları) de-duplicate edilerek yutulmaz.
             const pageSig = pageNum + '_' + r.sig;
             const photoKey = pageSig + '_photo';
             
@@ -607,8 +692,8 @@ async function scrollAndAccumulateReviews(tabId, uniquePhotos, uniqueTexts, allR
                     addedAnyNew = true;
                 }
             }
-            if ((r.hasText || r.images.length > 0) && !allReviewsMap.has(pageSig)) {
-                allReviewsMap.set(pageSig, { text: r.text, images: r.images });
+            if ((r.hasText || r.hasPhoto) && !allReviewsMap.has(pageSig)) {
+                allReviewsMap.set(pageSig, { text: r.text, images: r.images, hasPhoto: r.hasPhoto });
                 addedAnyNew = true;
             }
         });
@@ -625,9 +710,9 @@ async function scrollAndAccumulateReviews(tabId, uniquePhotos, uniqueTexts, allR
     processStats(stats);
     
     // 2. Adım adım aşağı kaydır ve her adımda oku
-    // Küçük adımlarla yavaşça kaydırarak sanal listenin (React Virtualized) kartları unmount etme aralığını (gap) sıfırlıyoruz.
     const steps = 10;
     for (let i = 0; i < steps; i++) {
+        if (scanId !== 0 && scanId !== currentScanId) break; // ANINDA İPTAL
         await chrome.scripting.executeScript({
             target: { tabId },
             func: () => window.scrollBy(0, 750)
@@ -639,13 +724,15 @@ async function scrollAndAccumulateReviews(tabId, uniquePhotos, uniqueTexts, allR
     }
     
     // 3. En aşağı kaydır ve son durumu oku
-    await chrome.scripting.executeScript({
-        target: { tabId },
-        func: () => window.scrollTo(0, document.documentElement.scrollHeight || document.body.scrollHeight)
-    }).catch(() => {});
-    await new Promise(r => setTimeout(r, 200));
-    stats = await getReviewSignaturesOnPage(tabId);
-    processStats(stats);
+    if (scanId === 0 || scanId === currentScanId) {
+        await chrome.scripting.executeScript({
+            target: { tabId },
+            func: () => window.scrollTo(0, document.documentElement.scrollHeight || document.body.scrollHeight)
+        }).catch(() => {});
+        await new Promise(r => setTimeout(r, 200));
+        stats = await getReviewSignaturesOnPage(tabId);
+        processStats(stats);
+    }
     
     const textOrPhotoCount = pageReviews.filter(r => r.hasText || r.hasPhoto).length;
     

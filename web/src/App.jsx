@@ -1,4 +1,6 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
+import ForceGraph2D from 'react-force-graph-2d';
+import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip as RechartsTooltip, Legend, ResponsiveContainer } from 'recharts';
 import './App.css'
 
 function App() {
@@ -28,6 +30,8 @@ function App() {
             setTaskId(urlTaskId);
             setIsAnalyzing(true);
             setCurrentStep('Veriler işleniyor...');
+            // URL'deki taskId'yi temizle (Sonsuz döngüyü ve sayfa sıfırlanmasını engeller)
+            window.history.replaceState({}, document.title, window.location.pathname);
         }
 
         let intervalId;
@@ -200,12 +204,16 @@ function App() {
                                         <h3>Gerçek Güven Skoru</h3>
                                         <div className="score-display">
                                             <span className={`score-value ${analysisResult.true_trust_score < 3.0 ? 'danger' : 'safe'}`}>
-                                                {analysisResult.true_trust_score}
+                                                {Number(analysisResult.true_trust_score).toFixed(2)}
                                             </span>
                                             <span className="score-max">/ 5.0</span>
                                         </div>
                                         <div className="bot-percentage">
-                                            Toplam {analysisResult.total_reviews} yazılı yorum incelendi. İhlal oranı: %{analysisResult.bot_percentage}
+                                            En güncel {analysisResult.analyzed_reviews_count || analysisResult.total_reviews} yorum incelendi.
+                                            {analysisResult.analyzed_reviews_count && analysisResult.total_reviews > analysisResult.analyzed_reviews_count && (
+                                                <> (toplam {analysisResult.total_reviews} arasından)</>
+                                            )}
+                                            {' '}İhlal oranı: %{analysisResult.bot_percentage}
                                         </div>
                                     </div>
 
@@ -217,8 +225,12 @@ function App() {
                                                 <strong className="stat-val">{analysisResult.total_ratings}</strong>
                                             </div>
                                             <div className="stat-row">
-                                                <span className="stat-label">Toplam Yazılı Yorum:</span>
+                                                <span className="stat-label">Toplam Yorum Sayısı:</span>
                                                 <strong className="stat-val">{analysisResult.total_reviews}</strong>
+                                            </div>
+                                            <div className="stat-row">
+                                                <span className="stat-label">İncelenen Yorum:</span>
+                                                <strong className="stat-val" style={{ color: 'var(--accent-blue)' }}>{analysisResult.analyzed_reviews_count || analysisResult.total_reviews}</strong>
                                             </div>
                                             <div className="stat-row">
                                                 <span className="stat-label">Fotoğraflı Değerlendirme:</span>
@@ -234,7 +246,7 @@ function App() {
                                     <div className="glass-card">
                                         <h3>E-Ticaret Sitesi Skoru</h3>
                                         <div className="score-display">
-                                            <span className="score-value safe">{analysisResult.platform_score}</span>
+                                            <span className="score-value safe">{Number(analysisResult.platform_score).toFixed(1)}</span>
                                             <span className="score-max">/ 5.0</span>
                                         </div>
                                         <p style={{ color: 'var(--text-muted)', marginTop: '1rem', fontSize: '0.9rem' }}>
@@ -242,6 +254,80 @@ function App() {
                                         </p>
                                     </div>
                                 </div>
+
+                                {/* Graph & Time Series Container */}
+                                {analysisResult.graph_data && analysisResult.time_series && (
+                                    <div className="analytics-grid" style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '2rem', marginBottom: '2rem' }}>
+                                        {/* Ağ Görselleştirme */}
+                                        <div className="glass-card" style={{ height: '480px', display: 'flex', flexDirection: 'column' }}>
+                                            <h3 style={{ marginBottom: '0.5rem', borderBottom: '1px solid var(--border-color)', paddingBottom: '0.5rem' }}>İnteraktif Ağ Analizi (Neo4j)</h3>
+                                            <p style={{ color: 'var(--text-muted)', fontSize: '0.85rem', marginBottom: '1rem', lineHeight: '1.4' }}>
+                                                Bu grafik, yorum yapan kullanıcıların ürünle olan ilişkisini gösterir. 
+                                                <span style={{ color: '#ef4444', fontWeight: 'bold' }}> Kırmızı noktalar</span> şüpheli/bot hesapları, 
+                                                <span style={{ color: '#22c55e', fontWeight: 'bold' }}> yeşil noktalar</span> organik hesapları temsil eder. Kümelenme (Swarm) tespiti için kullanılır. 
+                                                <br/><strong>İpucu:</strong> Bir noktayı sabitlemek veya serbest bırakmak için üzerine tıklayın.
+                                            </p>
+                                            <div style={{ flex: 1, position: 'relative', overflow: 'hidden', borderRadius: '8px', background: 'rgba(0,0,0,0.2)' }}>
+                                                <ForceGraph2D
+                                                    graphData={analysisResult.graph_data}
+                                                    nodeLabel="name"
+                                                    nodeColor={node => {
+                                                        const baseColor = node.group === 1 ? '#3b82f6' : (node.group === 3 ? '#ef4444' : '#22c55e');
+                                                        return node.fx ? '#f59e0b' : baseColor; // Sabitlenmişse turuncu olsun
+                                                    }}
+                                                    nodeVal={node => node.val || 2}
+                                                    linkColor="color"
+                                                    linkWidth={1}
+                                                    width={800}
+                                                    height={350}
+                                                    backgroundColor="transparent"
+                                                    onNodeDrag={(node) => {
+                                                        node.fx = node.x;
+                                                        node.fy = node.y;
+                                                    }}
+                                                    onNodeDragEnd={node => {
+                                                        node.fx = node.x;
+                                                        node.fy = node.y;
+                                                    }}
+                                                    onNodeClick={node => {
+                                                        if (node.id === 'product') return; // Ana düğüm hep sabit kalmalı
+                                                        if (node.fx) {
+                                                            node.fx = null;
+                                                            node.fy = null;
+                                                        } else {
+                                                            node.fx = node.x;
+                                                            node.fy = node.y;
+                                                        }
+                                                    }}
+                                                />
+                                            </div>
+                                        </div>
+                                        
+                                        {/* Zaman Serisi / Swarm Grafiği */}
+                                        <div className="glass-card" style={{ height: '480px', display: 'flex', flexDirection: 'column' }}>
+                                            <h3 style={{ marginBottom: '0.5rem', borderBottom: '1px solid var(--border-color)', paddingBottom: '0.5rem' }}>Zaman Serisi (Yorum Patlaması / Swarm)</h3>
+                                            <p style={{ color: 'var(--text-muted)', fontSize: '0.85rem', marginBottom: '1rem', lineHeight: '1.4' }}>
+                                                Bu grafik, yorumların zaman içindeki dağılımını gösterir. Kısa bir zaman diliminde aniden artan <span style={{ color: '#ef4444', fontWeight: 'bold' }}>kırmızı noktalar (şüpheli yorumlar)</span>, organize bir bot saldırısını (Yorum Patlaması) işaret eder.
+                                            </p>
+                                            <div style={{ flex: 1, paddingRight: '1rem' }}>
+                                                <ResponsiveContainer width="100%" height="100%">
+                                                    <LineChart data={analysisResult.time_series}>
+                                                        <CartesianGrid strokeDasharray="3 3" stroke="#333" />
+                                                        <XAxis dataKey="date" stroke="#888" tick={{fontSize: 12}} />
+                                                        <YAxis stroke="#888" />
+                                                        <RechartsTooltip 
+                                                            contentStyle={{ backgroundColor: '#1a1a2e', borderColor: '#333', color: '#fff' }}
+                                                            itemStyle={{ color: '#fff' }}
+                                                        />
+                                                        <Legend />
+                                                        <Line type="monotone" dataKey="organic" name="Organik" stroke="#22c55e" strokeWidth={2} activeDot={{ r: 8 }} />
+                                                        <Line type="monotone" dataKey="suspicious" name="Şüpheli (Bot)" stroke="#ef4444" strokeWidth={2} activeDot={{ r: 8 }} />
+                                                    </LineChart>
+                                                </ResponsiveContainer>
+                                            </div>
+                                        </div>
+                                    </div>
+                                )}
 
                                 {/* Suspicious Reviews List */}
                                 {analysisResult.suspicious_reviews && analysisResult.suspicious_reviews.length > 0 && (

@@ -77,6 +77,7 @@ async def _run_analysis_pipeline(task_id: str, url: str, sentiment_analyzer, htm
                 review_dicts.append({
                     "text": r.get("text", ""),
                     "images": r.get("images", []),
+                    "hasPhoto": r.get("hasPhoto", False),
                     "rating": r.get("rating"),
                     "date": r.get("date"),
                     "author": r.get("author")
@@ -87,6 +88,7 @@ async def _run_analysis_pipeline(task_id: str, url: str, sentiment_analyzer, htm
                 review_dicts.append({
                     "text": c,
                     "images": [],
+                    "hasPhoto": False,
                     "rating": None,
                     "date": None,
                     "author": None
@@ -98,13 +100,9 @@ async def _run_analysis_pipeline(task_id: str, url: str, sentiment_analyzer, htm
         TASKS_DB[task_id]["current_step"] = "2/3: Görüntü Analizi Yapılıyor..."
         TASKS_DB[task_id]["progress"] = 50
         
-        photo_reviews_count = 0
-        # Öncelik: Extension'dan doğrudan gelen photo_reviews_count
-        if extracted_data and extracted_data.get("photo_reviews_count"):
-            photo_reviews_count = int(extracted_data.get("photo_reviews_count", 0))
-        # Fallback: detailed_reviews içinden say
-        elif detailed_reviews:
-            photo_reviews_count = sum(1 for r in detailed_reviews if r.get("images"))
+        # Fotoğraf sayısı: Sadece analiz edilen (max 250) review_dicts içindeki görselleri say
+        # Eklentiden gelen hasPhoto bayrağını da kontrol ederek lazy-load eksiklerini telafi et
+        photo_reviews_count = sum(1 for r in review_dicts if r.get("hasPhoto") or (r.get("images") and len(r.get("images", [])) > 0))
         
         if detailed_reviews:
             try:
@@ -157,6 +155,54 @@ async def _run_analysis_pipeline(task_id: str, url: str, sentiment_analyzer, htm
         TASKS_DB[task_id]["progress"] = 85
         await asyncio.sleep(1.0)
 
+        # --- Graph Data ve Time Series Üretimi ---
+        nodes = [{"id": "product", "group": 1, "name": "İncelenen Ürün", "val": 20, "fx": 0, "fy": 0}]
+        links = []
+        time_series_map = {}
+        
+        suspicious_texts = {s.get("text", "").strip() for s in suspicious_list}
+        
+        for idx, r in enumerate(review_dicts):
+            txt = str(r.get("text", "")).strip()
+            
+            date_str = r.get("date")
+            if not date_str or str(date_str) == "None":
+                date_str = "Bilinmeyen Tarih"
+            else:
+                date_str = str(date_str).strip()
+                
+            author = r.get("author")
+            if not author or str(author) == "None":
+                author = f"Anonim_{idx}"
+            else:
+                author = str(author).strip()
+            
+            is_suspicious = txt in suspicious_texts
+            
+            node_id = f"user_{idx}"
+            nodes.append({
+                "id": node_id,
+                "group": 3 if is_suspicious else 2,
+                "name": author,
+                "isBot": is_suspicious,
+                "val": 5 if is_suspicious else 2
+            })
+            links.append({
+                "source": node_id,
+                "target": "product",
+                "color": "#ef4444" if is_suspicious else "#22c55e"
+            })
+            
+            if date_str not in time_series_map:
+                time_series_map[date_str] = {"date": date_str, "organic": 0, "suspicious": 0}
+            
+            if is_suspicious:
+                time_series_map[date_str]["suspicious"] += 1
+            else:
+                time_series_map[date_str]["organic"] += 1
+                
+        time_series = list(time_series_map.values())
+
         TASKS_DB[task_id]["status"] = "COMPLETED"
         TASKS_DB[task_id]["progress"] = 100
         TASKS_DB[task_id]["current_step"] = "Analiz Tamamlandı!"
@@ -165,10 +211,12 @@ async def _run_analysis_pipeline(task_id: str, url: str, sentiment_analyzer, htm
             "true_trust_score": true_trust_score,
             "bot_percentage": bot_percentage,
             "total_ratings": total_ratings,
-            "total_reviews": true_review_count,
-            "analyzed_reviews_count": len(review_dicts),
-            "photo_reviews_count": photo_reviews_count,
-            "suspicious_reviews": suspicious_list
+            "total_reviews": true_review_count,       
+            "analyzed_reviews_count": len(review_dicts), 
+            "photo_reviews_count": photo_reviews_count, 
+            "suspicious_reviews": suspicious_list,
+            "graph_data": {"nodes": nodes, "links": links},
+            "time_series": time_series
         }
 
         # ---- VERİTABANINA KAYDET (Mobil Senkronizasyon İçin) ----

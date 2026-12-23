@@ -8,7 +8,13 @@ from typing import List, Dict, Any, Optional
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
-from ai.src.preprocessing.text_cleaner import clean_text, calculate_text_complexity
+from ai.src.preprocessing.text_cleaner import (
+    clean_text, 
+    calculate_text_complexity,
+    calculate_uppercase_ratio,
+    count_repeated_characters,
+    count_excessive_punctuation
+)
 
 logger = logging.getLogger(__name__)
 
@@ -39,14 +45,14 @@ def parse_turkish_date(date_str: Any) -> Optional[date]:
         except ValueError:
             pass
             
-    # 2. Standart Gün.Ay.Yıl Formatı Kontrolü (DD.MM.YYYY veya DD/MM/YYYY)
-    dot_match = re.match(r'^(\d{1,2})[\./](\d{1,2})[\./](\d{4})$', date_str)
-    if dot_match:
+    # 2. Standart TR Formatı (DD.MM.YYYY veya DD/MM/YYYY)
+    tr_match = re.match(r'^(\d{1,2})[./](\d{1,2})[./](\d{4})$', date_str)
+    if tr_match:
         try:
-            return date(int(dot_match.group(3)), int(dot_match.group(2)), int(dot_match.group(1)))
+            return date(int(tr_match.group(3)), int(tr_match.group(2)), int(tr_match.group(1)))
         except ValueError:
             pass
-
+            
     # 3. Türkçe Ay İsimli Format Kontrolü (Örn: "30 mayıs 2026")
     try:
         parts = date_str.split()
@@ -76,7 +82,9 @@ class ReviewDetector:
         self.llm_phrases = [
             "sonuç olarak", "şunu belirtmek isterim ki", "özetle", "öncelikle", 
             "açıkçası", "mükemmel bir fiyat", "kesinlikle tavsiye", 
-            "şiddetle tavsiye", "beklentilerimi fazlasıyla", "iyi bir seçenek"
+            "şiddetle tavsiye", "beklentilerimi fazlasıyla", "iyi bir seçenek",
+            "yapay zeka", "dikkat edilmesi gereken", "şüphesiz ki", "genel hatlarıyla",
+            "performans ürünü", "göz önüne alındığında", "her şeyden önce"
         ]
 
     def detect(self, reviews: List[Dict[str, Any]], sentiment_analyzer, actual_platform_score: float = 4.5) -> Dict[str, Any]:
@@ -120,6 +128,7 @@ class ReviewDetector:
         # Ön hazırlık ve NLP Analizleri
         cleaned_texts = []
         complexities = []
+        stylometries = []
         sentiments = []
         parsed_dates = []
         ratings = []
@@ -133,6 +142,14 @@ class ReviewDetector:
             
             comp = calculate_text_complexity(txt)
             complexities.append(comp)
+            
+            # Stilometri Analizi (Ham metin üzerinden)
+            stylo = {
+                "upper_ratio": calculate_uppercase_ratio(txt),
+                "repeated_chars": count_repeated_characters(txt),
+                "excessive_punct": count_excessive_punctuation(txt)
+            }
+            stylometries.append(stylo)
             
             # NLP Duygu Analizi
             sent = sentiment_analyzer.analyze(cleaned) if cleaned else {"label": "NEUTRAL", "score": 0.5}
@@ -264,21 +281,35 @@ class ReviewDetector:
                                 
                     # B. Standart Swarm (Olumlu Bot Yorum Bombardımanı): Patlama günündeki yorumların %70'i pozitifse
                     elif pos_count >= 3 and pos_count / count >= 0.7:
+                        # Gizli İsim Kontrolü (Swarm içindeki isimsiz profil yoğunluğu)
+                        anonymous_count = 0
+                        for idx in indices:
+                            author = str(reviews[idx].get("author", "")).strip().lower()
+                            if author in ["kullanıcı", "****", "müşteri", ""] or author.count('*') >= 2:
+                                anonymous_count += 1
+                        
+                        is_anonymous_swarm = anonymous_count / count >= 0.8
+                        
                         for idx in indices:
                             rating = ratings[idx]
                             sent = sentiments[idx]
                             # Sadece pozitif olanları flagle
                             is_pos = (rating is not None and rating >= 4) or (sent["label"] == "POSITIVE")
                             if is_pos:
-                                self._add_suspicion(suspicious_map, idx, reviews[idx]["text"], 
-                                                    "Yorum patlaması (Swarm): Kısa sürede gerçekleştirilen organize olumlu bot faaliyeti kümesine dahil.")
+                                if is_anonymous_swarm:
+                                    self._add_suspicion(suspicious_map, idx, reviews[idx]["text"], 
+                                                        "Gizli İsimli Bot Ağı (Swarm): Kısa sürede gerçekleştirilen organize, ağırlıklı olarak isimsiz/gizli profillerden oluşan bot bombardımanı.")
+                                else:
+                                    self._add_suspicion(suspicious_map, idx, reviews[idx]["text"], 
+                                                        "Yorum patlaması (Swarm): Kısa sürede gerçekleştirilen organize olumlu bot faaliyeti kümesine dahil.")
 
         # -------------------------------------------------------------
-        # 5. Klasik NLP Kuralı & Yapay Zeka (LLM) Dili Tespiti
+        # 5. Klasik NLP Kuralı, Yapay Zeka (LLM) Dili ve Stilometri Tespiti
         # -------------------------------------------------------------
         for i in range(n_reviews):
             comp = complexities[i]
             cleaned = cleaned_texts[i]
+            stylo = stylometries[i]
             
             # LLM Tespiti: Jenerik kalıpların uzun metinlerde sık kullanılması
             if cleaned and comp["word_count"] > 10:
@@ -287,7 +318,22 @@ class ReviewDetector:
                     self._add_suspicion(suspicious_map, i, reviews[i]["text"], 
                                         "Yapay zeka (LLM) paterni: Doğal olmayan, jenerik AI üslubu barındıran övgü metni.")
             
-            # Karakter tekrarı (anlamsız harf dizilimi)
+            # Stilometri 1: Karakter uzatması (örn: süpeeeeeeer)
+            if stylo["repeated_chars"] >= 1:
+                self._add_suspicion(suspicious_map, i, reviews[i]["text"], 
+                                    "Stilometrik Anomali (Harf Uzatma): Ciddiyetsiz veya manipülatif kelime uzatması içeriyor.")
+
+            # Stilometri 2: Noktalama aşımı (örn: Harika!!!!!!!!!!)
+            if stylo["excessive_punct"] >= 1:
+                self._add_suspicion(suspicious_map, i, reviews[i]["text"], 
+                                    "Stilometrik Anomali (Noktalama Aşımı): Anormal düzeyde ünlem/soru işareti kullanımı.")
+
+            # Stilometri 3: Agresif Büyük Harf Kullanımı
+            if stylo["upper_ratio"] >= 0.5 and comp["word_count"] >= 5:
+                self._add_suspicion(suspicious_map, i, reviews[i]["text"], 
+                                    "Stilometrik Anomali (Büyük Harf): Agresif ve dikkat çekmeye çalışan manipülatif büyük harf kullanımı.")
+            
+            # Karakter tekrarı (anlamsız harf dizilimi, örn: asdasd)
             if comp["avg_word_length"] > 15:
                 self._add_suspicion(suspicious_map, i, reviews[i]["text"], 
                                     "Yapay dil kalıbı: Anlamsız derecede uzun harf dizilimi içeriyor.")
@@ -366,7 +412,7 @@ class ReviewDetector:
             
             organic_points = max(0.0, total_points - bot_points - attack_points)
             calculated_score = organic_points / organic_ratings_count
-            true_trust_score = round(max(1.0, min(5.0, calculated_score)), 1)
+            true_trust_score = round(max(1.0, min(5.0, calculated_score)), 2)
 
         # Metriklerin toplanması
         metrics = {
